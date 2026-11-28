@@ -10,18 +10,26 @@
 
 static const char *const day_names[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
 
+enum {
+    MONDAY_TO_THURSDAY = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4),
+    FRIDAY_TO_SUNDAY = (1u << 5) | (1u << 6) | (1u << 0)
+};
+
 static const ScheduleRule default_schedule[] = {
-    { 19 * 60, 21 * 60, 65, SCHEDULE_ALL_DAYS },
-    { 21 * 60, 23 * 60, 60, SCHEDULE_ALL_DAYS },
-    { 23 * 60, 23 * 60 + 59, 55, SCHEDULE_ALL_DAYS },
-    { 23 * 60 + 59, 1 * 60, 50, SCHEDULE_ALL_DAYS },
-    { 1 * 60, 2 * 60, 45, SCHEDULE_ALL_DAYS },
     { 2 * 60, 6 * 60, 40, SCHEDULE_ALL_DAYS },
     { 6 * 60, 6 * 60 + 10, 60, SCHEDULE_ALL_DAYS },
     { 6 * 60 + 10, 6 * 60 + 20, 70, SCHEDULE_ALL_DAYS },
     { 6 * 60 + 20, 6 * 60 + 30, 80, SCHEDULE_ALL_DAYS },
     { 6 * 60 + 30, 17 * 60, 90, SCHEDULE_ALL_DAYS },
-    { 17 * 60, 19 * 60, 70, SCHEDULE_ALL_DAYS }
+    { 17 * 60, 19 * 60, 70, MONDAY_TO_THURSDAY },
+    { 19 * 60, 21 * 60, 65, MONDAY_TO_THURSDAY },
+    { 21 * 60, 23 * 60, 60, MONDAY_TO_THURSDAY },
+    { 23 * 60, 23 * 60 + 59, 55, MONDAY_TO_THURSDAY },
+    { 23 * 60 + 59, 1 * 60, 50, MONDAY_TO_THURSDAY },
+    { 1 * 60, 2 * 60, 45, MONDAY_TO_THURSDAY },
+    { 17 * 60, 23 * 60 + 59, 80, FRIDAY_TO_SUNDAY },
+    { 0, 2 * 60, 70, FRIDAY_TO_SUNDAY },
+    { 2 * 60, 6 * 60, 55, FRIDAY_TO_SUNDAY }
 };
 
 static const char *skip_space(const char *text)
