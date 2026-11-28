@@ -12,11 +12,14 @@
 #include <string.h>
 #include <wchar.h>
 
+#include "brightness_worker.h"
+#include "display_mirror.h"
+#include "display_rotation.h"
 #include "resource.h"
+#include "schedule.h"
+#include "schedule_editor.h"
 
 #define CFG_NAME "brightness.cfg"
-#define MAX_MONITORS 16
-#define MAX_RULES 128
 
 #define ID_TOPMOST 1001
 #define ID_RAISE 1002
@@ -25,25 +28,34 @@
 #define ID_TRAY_EXIT 1005
 #define ID_STARTUP 1006
 #define ID_EDIT_SCHEDULE 1007
+#define ID_FORCE_OVERLAY 1008
 
 #define ID_SLIDER_BASE 2000
 #define ID_BLACKOUT_BASE 3000
 #define ID_VALUE_BASE 4000
 #define ID_MONITOR_AUTO_BASE 5000
+#define ID_TRANSFORM_BASE 6000
 
 #define TIMER_AUTO 1
 #define TIMER_TOPMOST 2
 #define TIMER_DISPLAY_REFRESH 3
 #define TIMER_TRAY_RETRY 4
+#define TIMER_MIRROR 5
 
 #define WM_TRAYICON (WM_APP + 1)
 #define WM_TOPMOST_RECHECK (WM_APP + 2)
+#define WM_BRIGHTNESS_RESULT (WM_APP + 3)
+#define HOTKEY_RESET_DISPLAY 1
+#define MIRROR_HORIZONTAL 1u
+#define MIRROR_VERTICAL 2u
 
 #define SINGLE_INSTANCE_MUTEX_NAME L"Local\\ScreenDimmer.SingleInstance"
 #define SHOW_EXISTING_MESSAGE_NAME L"ScreenDimmer.ShowExisting"
 #define STARTUP_RUN_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
 #define STARTUP_VALUE_NAME L"ScreenDimmer"
 #define STARTUP_ARGUMENTS L"silent"
+#define SETTINGS_KEY L"Software\\ScreenDimmer"
+#define OVERLAY_SETTING L"ForceOverlay"
 
 #ifndef WDA_MONITOR
 #define WDA_MONITOR 0x00000001
@@ -58,16 +70,16 @@
 #endif
 
 typedef struct {
-    int start_minutes;
-    int end_minutes;
-    int value;
-} ScheduleRule;
-
-typedef struct {
     HMONITOR handle;
     RECT rect;
     HWND overlay;
+    DisplayMirror *mirror;
+    unsigned int mirror_axes;
+    wchar_t device_path[128];
+    UINT_PTR brightness_id;
+    BrightnessMode brightness_mode;
     int brightness;
+    BOOL brightness_requested;
     BOOL blackout;
     BOOL automatic;
 } MonitorDimmer;
@@ -75,15 +87,30 @@ typedef struct {
 typedef struct {
     HMONITOR handle;
     RECT rect;
+    wchar_t device_path[128];
+    UINT_PTR brightness_id;
+    BrightnessMode brightness_mode;
     int brightness;
+    BOOL brightness_requested;
     BOOL blackout;
     BOOL automatic;
 } MonitorState;
 
+typedef enum {
+    TRANSFORM_LEFT,
+    TRANSFORM_RIGHT,
+    TRANSFORM_HALF_TURN,
+    TRANSFORM_FLIP_HORIZONTAL,
+    TRANSFORM_FLIP_VERTICAL,
+    TRANSFORM_RESTORE,
+    TRANSFORM_COMMAND_COUNT
+} DisplayTransform;
+
 static HINSTANCE g_inst;
 static HWND g_main;
+static HMENU g_advanced_menu;
+static HMENU g_transform_menu;
 static HWND g_mode_label;
-static HWND g_cfg_label;
 static HWND g_sliders[MAX_MONITORS];
 static HWND g_value_labels[MAX_MONITORS];
 static HWND g_blackout_checks[MAX_MONITORS];
@@ -95,31 +122,19 @@ static HBRUSH g_black_brush;
 
 static MonitorDimmer g_monitors[MAX_MONITORS];
 static int g_monitor_count;
+static BOOL g_brightness_worker_ready;
+static BOOL g_probe_display_changes;
+static BOOL g_force_overlay;
+static BOOL g_reset_hotkey_registered;
+static UINT_PTR g_next_brightness_id;
 
 static ScheduleRule g_schedule[MAX_RULES];
 static int g_schedule_count;
-static BOOL g_using_built_in_schedule;
 static wchar_t g_cfg_path[MAX_PATH];
-
-/* Keep the standalone EXE useful until a brightness.cfg is placed beside it. */
-static const ScheduleRule g_default_schedule[] = {
-    { 19 * 60, 21 * 60, 65 },
-    { 21 * 60, 23 * 60, 60 },
-    { 23 * 60, 23 * 60 + 59, 55 },
-    { 23 * 60 + 59, 1 * 60, 50 },
-    { 1 * 60, 2 * 60, 45 },
-    { 2 * 60, 6 * 60, 40 },
-    { 6 * 60, 6 * 60 + 10, 60 },
-    { 6 * 60 + 10, 6 * 60 + 20, 70 },
-    { 6 * 60 + 20, 6 * 60 + 30, 80 },
-    { 6 * 60 + 30, 17 * 60, 90 },
-    { 17 * 60, 19 * 60, 70 }
-};
 
 static BOOL g_controls_ready;
 static BOOL g_updating_controls;
 static int g_displayed_auto_count = -1;
-static BOOL g_cfg_label_initialized;
 static BOOL g_guard_status_shown;
 static BOOL g_tray_added;
 static BOOL g_tray_requested;
@@ -279,69 +294,6 @@ static void resolve_cfg_path(void)
     g_cfg_path[MAX_PATH - 1] = L'\0';
 }
 
-static DWORD ensure_cfg_file(void)
-{
-    HANDLE file;
-    DWORD error = ERROR_SUCCESS;
-    size_t i;
-
-    /* CREATE_NEW preserves any existing schedule, including an empty file. */
-    file = CreateFileW(g_cfg_path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
-                       CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (file == INVALID_HANDLE_VALUE) {
-        error = GetLastError();
-        return error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS
-            ? ERROR_SUCCESS : error;
-    }
-
-    for (i = 0; i < sizeof(g_default_schedule) / sizeof(g_default_schedule[0]); i++) {
-        const ScheduleRule *rule = &g_default_schedule[i];
-        char line[64];
-        DWORD written;
-        int length = snprintf(line, sizeof(line), "%02d:%02d-%02d:%02d = %d\r\n",
-                              rule->start_minutes / 60, rule->start_minutes % 60,
-                              rule->end_minutes / 60, rule->end_minutes % 60,
-                              rule->value);
-        if (!WriteFile(file, line, (DWORD)length, &written, NULL)) {
-            error = GetLastError();
-            break;
-        }
-        if (written != (DWORD)length) {
-            error = ERROR_WRITE_FAULT;
-            break;
-        }
-    }
-    if (!CloseHandle(file) && error == ERROR_SUCCESS) error = GetLastError();
-    if (error != ERROR_SUCCESS) DeleteFileW(g_cfg_path);
-    return error;
-}
-
-static void edit_schedule(HWND hwnd)
-{
-    wchar_t arguments[MAX_PATH + 3];
-    wchar_t message[160];
-    DWORD error = ensure_cfg_file();
-    INT_PTR result;
-
-    if (error != ERROR_SUCCESS) {
-        _snwprintf(message, sizeof(message) / sizeof(message[0]),
-                   L"brightness.cfg 파일을 만들지 못했습니다. (오류 %lu)",
-                   (unsigned long)error);
-    } else {
-        /* .cfg files may not have an associated editor on Windows. */
-        _snwprintf(arguments, sizeof(arguments) / sizeof(arguments[0]),
-                   L"\"%ls\"", g_cfg_path);
-        result = (INT_PTR)ShellExecuteW(hwnd, L"open", L"notepad.exe", arguments,
-                                       NULL, SW_SHOWNORMAL);
-        if (result > 32) return;
-        _snwprintf(message, sizeof(message) / sizeof(message[0]),
-                   L"brightness.cfg 파일을 열지 못했습니다. (오류 %ld)",
-                   (long)result);
-    }
-    message[(sizeof(message) / sizeof(message[0])) - 1] = L'\0';
-    MessageBoxW(hwnd, message, utf8_wide("화면 필터 밝기"), MB_OK | MB_ICONERROR);
-}
-
 static BOOL has_silent_option(void)
 {
     int argc, i;
@@ -360,6 +312,30 @@ static BOOL has_silent_option(void)
     }
     LocalFree(argv);
     return silent;
+}
+
+static BOOL load_force_overlay(void)
+{
+    DWORD value = 0;
+    DWORD size = sizeof(value);
+
+    return RegGetValueW(HKEY_CURRENT_USER, SETTINGS_KEY, OVERLAY_SETTING, RRF_RT_REG_DWORD,
+                        NULL, &value, &size) == ERROR_SUCCESS && value != 0;
+}
+
+static LSTATUS save_force_overlay(BOOL enabled)
+{
+    HKEY key;
+    DWORD value = enabled;
+    LSTATUS status = RegCreateKeyExW(HKEY_CURRENT_USER, SETTINGS_KEY, 0, NULL, 0,
+                                    KEY_SET_VALUE, NULL, &key, NULL);
+
+    if (status == ERROR_SUCCESS) {
+        status = RegSetValueExW(key, OVERLAY_SETTING, 0, REG_DWORD,
+                                (const BYTE *)&value, sizeof(value));
+        RegCloseKey(key);
+    }
+    return status;
 }
 
 static wchar_t *current_executable_path(void)
@@ -594,100 +570,6 @@ static LSTATUS set_startup_registered(BOOL enabled)
     return ERROR_SUCCESS;
 }
 
-static void load_schedule(void)
-{
-    FILE *fp;
-    char line[256];
-
-    g_schedule_count = 0;
-    g_using_built_in_schedule = FALSE;
-    resolve_cfg_path();
-
-    fp = _wfopen(g_cfg_path, L"r");
-    if (!fp) {
-        memcpy(g_schedule, g_default_schedule, sizeof(g_default_schedule));
-        g_schedule_count = (int)(sizeof(g_default_schedule) / sizeof(g_default_schedule[0]));
-        g_using_built_in_schedule = TRUE;
-        return;
-    }
-
-    while (fgets(line, sizeof(line), fp) && g_schedule_count < MAX_RULES) {
-        int h1, m1, h2, m2, value;
-        if (sscanf(line, " %d:%d-%d:%d = %d", &h1, &m1, &h2, &m2, &value) == 5) {
-            if (h1 < 0 || h1 > 23 || h2 < 0 || h2 > 23 ||
-                m1 < 0 || m1 > 59 || m2 < 0 || m2 > 59) {
-                continue;
-            }
-            g_schedule[g_schedule_count].start_minutes = h1 * 60 + m1;
-            g_schedule[g_schedule_count].end_minutes = h2 * 60 + m2;
-            g_schedule[g_schedule_count].value = clamp_int(value, 5, 100);
-            g_schedule_count++;
-        }
-    }
-
-    fclose(fp);
-}
-
-static BOOL minutes_in_range(int now, int start, int end)
-{
-    if (start < end) {
-        return now >= start && now <= end;
-    }
-    return now >= start || now <= end;
-}
-
-static int pick_schedule_value(void)
-{
-    SYSTEMTIME st;
-    int now;
-    int i;
-
-    GetLocalTime(&st);
-    now = st.wHour * 60 + st.wMinute;
-
-    for (i = 0; i < g_schedule_count; i++) {
-        if (minutes_in_range(now, g_schedule[i].start_minutes, g_schedule[i].end_minutes)) {
-            return g_schedule[i].value;
-        }
-    }
-
-    return -1;
-}
-
-static void update_overlay_alpha(int index)
-{
-    BYTE alpha;
-
-    if (index < 0 || index >= g_monitor_count || !g_monitors[index].overlay) {
-        return;
-    }
-
-    alpha = g_monitors[index].blackout
-        ? 255
-        : (BYTE)(((100 - g_monitors[index].brightness) * 255) / 100);
-
-    set_overlay_alpha(g_monitors[index].overlay, alpha);
-}
-
-static void ensure_overlay_topmost(int index)
-{
-    RECT rc;
-
-    if (index < 0 || index >= g_monitor_count || !g_monitors[index].overlay) {
-        return;
-    }
-
-    rc = g_monitors[index].rect;
-    SetWindowPos(
-        g_monitors[index].overlay,
-        HWND_TOPMOST,
-        rc.left,
-        rc.top,
-        rc.right - rc.left,
-        rc.bottom - rc.top,
-        SWP_NOACTIVATE | SWP_SHOWWINDOW);
-}
-
 static void set_overlay_topmost(int index, BOOL enabled)
 {
     RECT rc;
@@ -699,18 +581,56 @@ static void set_overlay_topmost(int index, BOOL enabled)
     rc = g_monitors[index].rect;
     SetWindowPos(
         g_monitors[index].overlay,
-        enabled ? HWND_TOPMOST : HWND_NOTOPMOST,
+        enabled || g_monitors[index].mirror ? HWND_TOPMOST : HWND_NOTOPMOST,
         rc.left,
         rc.top,
         rc.right - rc.left,
         rc.bottom - rc.top,
-        SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SWP_NOACTIVATE);
+}
+
+static void update_overlay_alpha(int index)
+{
+    MonitorDimmer *monitor = &g_monitors[index];
+    BYTE alpha = 0;
+
+    if (monitor->blackout) {
+        alpha = 255;
+    } else if (monitor->brightness_mode == BRIGHTNESS_OVERLAY) {
+        alpha = (BYTE)(((100 - monitor->brightness) * 255) / 100);
+    }
+
+    if (alpha == 0) {
+        if (IsWindowVisible(monitor->overlay)) ShowWindow(monitor->overlay, SW_HIDE);
+        return;
+    }
+
+    set_overlay_alpha(monitor->overlay, alpha);
+    if (!IsWindowVisible(monitor->overlay)) {
+        set_overlay_topmost(index, g_topmost_enabled);
+        ShowWindow(monitor->overlay, SW_SHOWNOACTIVATE);
+        hide_overlay_from_capture(monitor->overlay);
+    }
+}
+
+static void update_brightness_requests(void)
+{
+    BrightnessRequest requests[MAX_MONITORS];
+    int i;
+
+    for (i = 0; i < g_monitor_count; i++) {
+        const MonitorDimmer *monitor = &g_monitors[i];
+        requests[i].monitor = monitor->handle;
+        requests[i].id = monitor->brightness_id;
+        requests[i].percent = monitor->brightness_requested ? monitor->brightness : -1;
+        requests[i].force_overlay = g_force_overlay;
+    }
+    brightness_worker_update(requests, g_monitor_count);
 }
 
 static void refresh_status(void)
 {
     char mode[128];
-    char cfg[256];
     int automatic_count = 0;
     int i;
 
@@ -725,20 +645,12 @@ static void refresh_status(void)
     }
 
     if (automatic_count != g_displayed_auto_count || g_guard_status_shown) {
-        _snprintf(mode, sizeof(mode), "모드: 자동(cfg) %d개 / 수동 %d개",
+        _snprintf(mode, sizeof(mode), "자동 %d개 / 수동 %d개",
                   automatic_count, g_monitor_count - automatic_count);
         mode[sizeof(mode) - 1] = '\0';
         set_text_utf8(g_mode_label, mode);
         g_displayed_auto_count = automatic_count;
         g_guard_status_shown = FALSE;
-    }
-
-    if (!g_cfg_label_initialized) {
-        _snprintf(cfg, sizeof(cfg), "cfg: %s | 규칙 %d개",
-                  g_using_built_in_schedule ? "내장 기본값" : CFG_NAME, g_schedule_count);
-        cfg[sizeof(cfg) - 1] = '\0';
-        set_text_utf8(g_cfg_label, cfg);
-        g_cfg_label_initialized = TRUE;
     }
 }
 
@@ -766,6 +678,27 @@ static void update_value_label(int index)
     _snprintf(text, sizeof(text), "%d%%", g_monitors[index].brightness);
     text[sizeof(text) - 1] = '\0';
     set_text_utf8(g_value_labels[index], text);
+}
+
+static void receive_brightness_result(int index)
+{
+    MonitorDimmer *monitor;
+    BrightnessResult result;
+
+    if (index < 0 || index >= g_monitor_count) return;
+    monitor = &g_monitors[index];
+    if (!brightness_worker_result(index, monitor->brightness_id, &result)) return;
+
+    monitor->brightness_mode = result.mode;
+    if (!monitor->brightness_requested) {
+        monitor->brightness = result.initial_percent >= 0
+            ? clamp_int(result.initial_percent, 5, 100) : 100;
+        if (g_controls_ready) {
+            SendMessageW(g_sliders[index], TBM_SETPOS, TRUE, monitor->brightness);
+            update_value_label(index);
+        }
+    }
+    update_overlay_alpha(index);
 }
 
 static BOOL would_all_blackout(int changed_index, BOOL changed_value)
@@ -835,10 +768,12 @@ static void set_brightness(int index, int value, BOOL manual)
 
     monitor = &g_monitors[index];
     brightness = clamp_int(value, 5, 100);
-    if (monitor->brightness != brightness) {
+    if (!monitor->brightness_requested || monitor->brightness != brightness) {
         monitor->brightness = brightness;
+        monitor->brightness_requested = TRUE;
         update_overlay_alpha(index);
         update_value_label(index);
+        update_brightness_requests();
     }
 
     if (manual) {
@@ -859,19 +794,23 @@ static void apply_value_to_automatic(int value)
 
     g_updating_controls = TRUE;
     for (i = 0; i < g_monitor_count; i++) {
-        if (!g_monitors[i].automatic || g_monitors[i].brightness == brightness) {
+        if (!g_monitors[i].automatic ||
+            (g_monitors[i].brightness_requested && g_monitors[i].brightness == brightness)) {
             continue;
         }
         g_monitors[i].brightness = brightness;
+        g_monitors[i].brightness_requested = TRUE;
         SendMessageW(g_sliders[i], TBM_SETPOS, TRUE, brightness);
         update_overlay_alpha(i);
         update_value_label(i);
     }
     g_updating_controls = FALSE;
+    update_brightness_requests();
 }
 
 static void tick_auto(void)
 {
+    SYSTEMTIME now;
     int value;
     int i;
 
@@ -888,7 +827,9 @@ static void tick_auto(void)
         return;
     }
 
-    value = pick_schedule_value();
+    GetLocalTime(&now);
+    value = schedule_pick(g_schedule, g_schedule_count, now.wDayOfWeek,
+                          now.wHour * 60 + now.wMinute);
     if (value >= 0) {
         apply_value_to_automatic(value);
     }
@@ -933,9 +874,28 @@ static LRESULT CALLBACK overlay_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM 
     return DefWindowProcW(hwnd, msg, wparam, lparam);
 }
 
+static void read_monitor_device_path(LPCWSTR display, wchar_t path[128])
+{
+    DISPLAY_DEVICEW device;
+    DWORD i;
+
+    path[0] = L'\0';
+    for (i = 0; ; i++) {
+        ZeroMemory(&device, sizeof(device));
+        device.cb = sizeof(device);
+        if (!EnumDisplayDevicesW(display, i, &device, EDD_GET_DEVICE_INTERFACE_NAME)) break;
+        if (!(device.StateFlags & DISPLAY_DEVICE_ACTIVE)) continue;
+        if (path[0] || !device.DeviceID[0]) {
+            path[0] = L'\0';
+            break;
+        }
+        wcscpy(path, device.DeviceID);
+    }
+}
+
 static BOOL CALLBACK enum_monitor_proc(HMONITOR monitor, HDC hdc, LPRECT rect, LPARAM data)
 {
-    MONITORINFO info;
+    MONITORINFOEXW info;
     MonitorDimmer *dimmer;
     HWND overlay;
 
@@ -948,7 +908,7 @@ static BOOL CALLBACK enum_monitor_proc(HMONITOR monitor, HDC hdc, LPRECT rect, L
     }
 
     info.cbSize = sizeof(info);
-    if (!GetMonitorInfoW(monitor, &info)) {
+    if (!GetMonitorInfoW(monitor, (MONITORINFO *)&info)) {
         return TRUE;
     }
 
@@ -956,6 +916,9 @@ static BOOL CALLBACK enum_monitor_proc(HMONITOR monitor, HDC hdc, LPRECT rect, L
     ZeroMemory(dimmer, sizeof(*dimmer));
     dimmer->handle = monitor;
     dimmer->rect = info.rcMonitor;
+    read_monitor_device_path(info.szDevice, dimmer->device_path);
+    dimmer->brightness_id = ++g_next_brightness_id;
+    dimmer->brightness_mode = g_brightness_worker_ready ? BRIGHTNESS_PENDING : BRIGHTNESS_OVERLAY;
     dimmer->brightness = 100;
     dimmer->blackout = FALSE;
     dimmer->automatic = TRUE;
@@ -979,9 +942,6 @@ static BOOL CALLBACK enum_monitor_proc(HMONITOR monitor, HDC hdc, LPRECT rect, L
     }
 
     dimmer->overlay = overlay;
-    set_overlay_alpha(overlay, 0);
-    ShowWindow(overlay, SW_SHOWNOACTIVATE);
-    hide_overlay_from_capture(overlay);
 
     g_monitor_count++;
     return TRUE;
@@ -1009,39 +969,28 @@ static void snapshot_monitor_states(MonitorState states[MAX_MONITORS], int *coun
     for (i = 0; i < g_monitor_count && i < MAX_MONITORS; i++) {
         states[i].handle = g_monitors[i].handle;
         states[i].rect = g_monitors[i].rect;
+        wcscpy(states[i].device_path, g_monitors[i].device_path);
+        states[i].brightness_id = g_monitors[i].brightness_id;
+        states[i].brightness_mode = g_monitors[i].brightness_mode;
         states[i].brightness = g_monitors[i].brightness;
+        states[i].brightness_requested = g_monitors[i].brightness_requested;
         states[i].blackout = g_monitors[i].blackout;
         states[i].automatic = g_monitors[i].automatic;
     }
 }
 
-static int find_monitor_state(MonitorState states[MAX_MONITORS], BOOL used[MAX_MONITORS],
-                              int count, int preferred_index, HMONITOR handle, const RECT *rect)
+static int find_monitor_state(const MonitorState states[MAX_MONITORS], const BOOL used[MAX_MONITORS],
+                              int count, const MonitorDimmer *monitor)
 {
     int i;
 
     for (i = 0; i < count; i++) {
-        if (!used[i] && states[i].handle == handle) {
+        if (used[i] || _wcsicmp(states[i].device_path, monitor->device_path) != 0) continue;
+        if (monitor->device_path[0] ||
+            (states[i].handle == monitor->handle && same_rect(&states[i].rect, &monitor->rect))) {
             return i;
         }
     }
-
-    for (i = 0; i < count; i++) {
-        if (!used[i] && same_rect(&states[i].rect, rect)) {
-            return i;
-        }
-    }
-
-    if (preferred_index >= 0 && preferred_index < count && !used[preferred_index]) {
-        return preferred_index;
-    }
-
-    for (i = 0; i < count; i++) {
-        if (!used[i]) {
-            return i;
-        }
-    }
-
     return -1;
 }
 
@@ -1053,13 +1002,19 @@ static void restore_monitor_states(MonitorState states[MAX_MONITORS], int count)
 
     ZeroMemory(used, sizeof(used));
     for (i = 0; i < g_monitor_count; i++) {
-        int match = find_monitor_state(states, used, count, i,
-                                       g_monitors[i].handle, &g_monitors[i].rect);
+        MonitorDimmer *monitor = &g_monitors[i];
+        int match = find_monitor_state(states, used, count, monitor);
         if (match >= 0) {
+            const MonitorState *state = &states[match];
             used[match] = TRUE;
-            g_monitors[i].brightness = states[match].brightness;
-            g_monitors[i].blackout = states[match].blackout;
-            g_monitors[i].automatic = states[match].automatic;
+            if (monitor->device_path[0] && monitor->handle == state->handle) {
+                monitor->brightness_id = state->brightness_id;
+                monitor->brightness_mode = state->brightness_mode;
+            }
+            monitor->brightness = state->brightness;
+            monitor->brightness_requested = state->brightness_requested;
+            monitor->blackout = state->blackout;
+            monitor->automatic = state->automatic;
         }
     }
 
@@ -1080,25 +1035,69 @@ static void restore_monitor_states(MonitorState states[MAX_MONITORS], int count)
     }
 }
 
+static HMENU append_submenu(HMENU parent, LPCWSTR title)
+{
+    HMENU menu = CreatePopupMenu();
+
+    if (menu && !AppendMenuW(parent, MF_POPUP, (UINT_PTR)menu, title)) {
+        DestroyMenu(menu);
+        return NULL;
+    }
+    return menu;
+}
+
+static void rebuild_transform_menu(void)
+{
+    static const wchar_t *const titles[] = {
+        L"왼쪽으로 90도 회전", L"오른쪽으로 90도 회전", L"180도 회전",
+        L"좌우 반전", L"상하 반전", L"원래대로"
+    };
+    int i;
+
+    while (GetMenuItemCount(g_transform_menu) > 0) {
+        if (!DeleteMenu(g_transform_menu, 0, MF_BYPOSITION)) return;
+    }
+    for (i = 0; i < g_monitor_count; i++) {
+        HMENU menu = g_transform_menu;
+        int action;
+        if (g_monitor_count > 1) {
+            wchar_t name[32];
+            swprintf(name, sizeof(name) / sizeof(name[0]), L"모니터 %d", i + 1);
+            menu = append_submenu(menu, name);
+            if (!menu) continue;
+        }
+        for (action = 0; action < TRANSFORM_COMMAND_COUNT; action++) {
+            UINT flags = MF_STRING;
+            if ((action == TRANSFORM_FLIP_HORIZONTAL &&
+                 (g_monitors[i].mirror_axes & MIRROR_HORIZONTAL)) ||
+                (action == TRANSFORM_FLIP_VERTICAL &&
+                 (g_monitors[i].mirror_axes & MIRROR_VERTICAL))) {
+                flags |= MF_CHECKED;
+            }
+            if (action == TRANSFORM_RESTORE) AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+            AppendMenuW(menu, flags, ID_TRANSFORM_BASE + i * TRANSFORM_COMMAND_COUNT + action,
+                        titles[action]);
+        }
+    }
+}
+
 static void create_main_controls(HWND hwnd)
 {
     int y;
     int i;
 
-    create_control(hwnd, L"STATIC", "화면 필터 밝기", SS_LEFT,
+    create_control(hwnd, L"STATIC", "화면 밝기", SS_LEFT,
                    0, 16, 14, 580, 28, g_title_font);
     create_control(hwnd, L"STATIC", "슬라이더는 밝기, 100% 어둡기는 안전을 위해 모든 모니터에 동시에 적용되지 않습니다.",
                    SS_LEFT, 0, 16, 45, 580, 22, g_font);
 
     g_mode_label = create_control(hwnd, L"STATIC", "", SS_LEFT,
                                   0, 16, 74, 580, 22, g_font);
-    g_cfg_label = create_control(hwnd, L"STATIC", "", SS_LEFT,
-                                 0, 16, 98, 580, 22, g_font);
 
     create_control(hwnd, L"STATIC", "", SS_ETCHEDHORZ,
-                   0, 16, 128, 580, 2, g_font);
+                   0, 16, 104, 580, 2, g_font);
 
-    y = 146;
+    y = 122;
     for (i = 0; i < g_monitor_count; i++) {
         char name[64];
         _snprintf(name, sizeof(name), "모니터 %d", i + 1);
@@ -1127,7 +1126,7 @@ static void create_main_controls(HWND hwnd)
 
         g_value_labels[i] = create_control(hwnd, L"STATIC", "100%", SS_RIGHT,
                                            ID_VALUE_BASE + i, 348, y + 4, 52, 24, g_font);
-        g_auto_checks[i] = create_control(hwnd, L"BUTTON", "자동(cfg)",
+        g_auto_checks[i] = create_control(hwnd, L"BUTTON", "자동",
                                           BS_AUTOCHECKBOX, ID_MONITOR_AUTO_BASE + i,
                                           410, y + 2, 86, 24, g_font);
         SendMessageW(g_auto_checks[i], BM_SETCHECK,
@@ -1143,7 +1142,7 @@ static void create_main_controls(HWND hwnd)
 
     create_control(hwnd, L"BUTTON", "필터 다시 앞으로", BS_PUSHBUTTON,
                    ID_RAISE, 16, y + 12, 282, 34, g_font);
-    create_control(hwnd, L"BUTTON", "모든 모니터 자동(cfg)", BS_PUSHBUTTON,
+    create_control(hwnd, L"BUTTON", "모든 모니터 자동", BS_PUSHBUTTON,
                    ID_AUTO, 314, y + 12, 282, 34, g_font);
 
     g_controls_ready = TRUE;
@@ -1158,12 +1157,8 @@ static void bring_overlays_to_front(void)
     int i;
 
     for (i = 0; i < g_monitor_count; i++) {
-        if (g_topmost_enabled) {
-            ensure_overlay_topmost(i);
-        } else {
-            set_overlay_topmost(i, FALSE);
-        }
-        ShowWindow(g_monitors[i].overlay, SW_SHOWNOACTIVATE);
+        if (!IsWindowVisible(g_monitors[i].overlay)) continue;
+        set_overlay_topmost(i, g_topmost_enabled);
     }
 
     ShowWindow(g_main, SW_SHOW);
@@ -1182,7 +1177,7 @@ static BOOL is_own_window(HWND hwnd)
 {
     int i;
 
-    if (hwnd == g_main) {
+    if (g_main && GetAncestor(hwnd, GA_ROOTOWNER) == g_main) {
         return TRUE;
     }
     for (i = 0; i < g_monitor_count; i++) {
@@ -1224,10 +1219,10 @@ static void topmost_watchdog(void)
 
     for (i = 0; i < g_monitor_count; i++) {
         HWND overlay = g_monitors[i].overlay;
-        if (overlay &&
+        if (overlay && IsWindowVisible(overlay) &&
             (!(GetWindowLongPtrW(overlay, GWL_EXSTYLE) & WS_EX_TOPMOST) ||
              has_overlapping_window_above(overlay, &g_monitors[i].rect))) {
-            ensure_overlay_topmost(i);
+            set_overlay_topmost(i, TRUE);
             raised_overlay = TRUE;
         }
     }
@@ -1327,7 +1322,7 @@ static void add_tray_icon(HWND hwnd)
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAYICON;
     nid.hIcon = g_app_icon ? g_app_icon : (HICON)LoadIconW(NULL, IDI_APPLICATION);
-    lstrcpynW(nid.szTip, utf8_wide("화면 필터 밝기"), sizeof(nid.szTip) / sizeof(nid.szTip[0]));
+    lstrcpynW(nid.szTip, utf8_wide("화면 밝기"), sizeof(nid.szTip) / sizeof(nid.szTip[0]));
 
     if (Shell_NotifyIconW(NIM_ADD, &nid)) {
         g_tray_added = TRUE;
@@ -1447,10 +1442,172 @@ static void show_tray_menu(HWND hwnd)
     PostMessageW(hwnd, WM_NULL, 0, 0);
 }
 
+static void stop_monitor_mirror(int index)
+{
+    MonitorDimmer *monitor = &g_monitors[index];
+
+    if (!monitor->mirror) return;
+    display_mirror_close(monitor->mirror);
+    monitor->mirror = NULL;
+    monitor->mirror_axes = 0;
+    set_overlay_topmost(index, g_topmost_enabled);
+}
+
+static void release_mirror_controls(HWND hwnd)
+{
+    int i;
+
+    for (i = 0; i < g_monitor_count; i++) {
+        if (g_monitors[i].mirror) return;
+    }
+    KillTimer(hwnd, TIMER_MIRROR);
+    if (g_reset_hotkey_registered) {
+        UnregisterHotKey(hwnd, HOTKEY_RESET_DISPLAY);
+        g_reset_hotkey_registered = FALSE;
+    }
+}
+
+static void stop_display_mirrors(HWND hwnd)
+{
+    int i;
+
+    for (i = 0; i < g_monitor_count; i++) stop_monitor_mirror(i);
+    release_mirror_controls(hwnd);
+}
+
+static void check_display_mirrors(HWND hwnd)
+{
+    BOOL changed = FALSE;
+    int i;
+
+    for (i = 0; i < g_monitor_count; i++) {
+        if (g_monitors[i].mirror && !display_mirror_active(g_monitors[i].mirror)) {
+            stop_monitor_mirror(i);
+            changed = TRUE;
+        }
+    }
+    if (changed) {
+        release_mirror_controls(hwnd);
+        rebuild_transform_menu();
+        if (IsWindowVisible(hwnd)) {
+            MessageBoxW(hwnd, L"반전 화면을 계속 표시할 수 없습니다.", L"모니터 임시 회전",
+                        MB_OK | MB_ICONINFORMATION);
+        }
+    }
+}
+
+static void toggle_monitor_mirror(HWND hwnd, int index, unsigned int axis)
+{
+    MonitorDimmer *monitor = &g_monitors[index];
+    unsigned int axes = monitor->mirror_axes ^ axis;
+    BOOL horizontal = (axes & MIRROR_HORIZONTAL) != 0;
+    BOOL vertical = (axes & MIRROR_VERTICAL) != 0;
+
+    if (axes == 0) {
+        stop_monitor_mirror(index);
+    } else {
+        BOOL success;
+
+        if (!g_reset_hotkey_registered) {
+            g_reset_hotkey_registered = RegisterHotKey(hwnd, HOTKEY_RESET_DISPLAY,
+                MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 'R');
+            if (!g_reset_hotkey_registered) {
+                MessageBoxW(hwnd, L"복원 단축키(Ctrl+Alt+Shift+R)를 등록하지 못했습니다.",
+                            L"모니터 임시 회전", MB_OK | MB_ICONERROR);
+                return;
+            }
+        }
+
+        if (monitor->mirror) {
+            success = display_mirror_set(monitor->mirror, horizontal, vertical);
+        } else {
+            monitor->mirror = display_mirror_open(monitor->handle, horizontal, vertical);
+            success = monitor->mirror != NULL;
+        }
+        if (success) {
+            monitor->mirror_axes = axes;
+            SetTimer(hwnd, TIMER_MIRROR, 500, NULL);
+            set_overlay_topmost(index, g_topmost_enabled);
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        } else {
+            MessageBoxW(hwnd, L"이 모니터의 반전 화면을 표시하지 못했습니다.",
+                        L"모니터 임시 회전", MB_OK | MB_ICONERROR);
+        }
+    }
+
+    release_mirror_controls(hwnd);
+    rebuild_transform_menu();
+}
+
+static void transform_monitor(HWND hwnd, int index, DisplayTransform action)
+{
+    static const int quarter_turns[] = { -1, 1, 2 };
+    HMONITOR monitor = g_monitors[index].handle;
+    LONG error;
+    BOOL success;
+
+    if (action == TRANSFORM_FLIP_HORIZONTAL || action == TRANSFORM_FLIP_VERTICAL) {
+        toggle_monitor_mirror(hwnd, index, action == TRANSFORM_FLIP_HORIZONTAL
+                             ? MIRROR_HORIZONTAL : MIRROR_VERTICAL);
+        return;
+    }
+
+    if (action == TRANSFORM_RESTORE) {
+        success = display_rotation_restore(monitor, &error);
+    } else {
+        success = display_rotation_apply(monitor, quarter_turns[action], &error);
+    }
+    if ((success || action == TRANSFORM_RESTORE) && g_monitors[index].mirror) {
+        stop_monitor_mirror(index);
+        release_mirror_controls(hwnd);
+        rebuild_transform_menu();
+    }
+    if (!success) {
+        wchar_t message[128];
+        swprintf(message, sizeof(message) / sizeof(message[0]),
+                 L"이 모니터의 화면 방향을 바꾸지 못했습니다. (오류 %ld)", error);
+        MessageBoxW(hwnd, message, L"모니터 임시 회전", MB_OK | MB_ICONERROR);
+    }
+}
+
 static void handle_command(HWND hwnd, int id)
 {
+    if (id >= ID_TRANSFORM_BASE &&
+        id < ID_TRANSFORM_BASE + g_monitor_count * TRANSFORM_COMMAND_COUNT) {
+        int command = id - ID_TRANSFORM_BASE;
+        transform_monitor(hwnd, command / TRANSFORM_COMMAND_COUNT,
+                          (DisplayTransform)(command % TRANSFORM_COMMAND_COUNT));
+        return;
+    }
+
     if (id == ID_EDIT_SCHEDULE) {
-        edit_schedule(hwnd);
+        if (edit_brightness_schedule(hwnd, g_cfg_path, g_schedule, &g_schedule_count)) {
+            tick_auto();
+        }
+        return;
+    }
+
+    if (id == ID_FORCE_OVERLAY) {
+        BOOL enabled = !g_force_overlay;
+        LSTATUS status = save_force_overlay(enabled);
+        int i;
+
+        if (status != ERROR_SUCCESS) {
+            wchar_t message[128];
+            swprintf(message, sizeof(message) / sizeof(message[0]),
+                     L"오버레이 설정을 저장하지 못했습니다. (오류 %ld)", (long)status);
+            MessageBoxW(hwnd, message, L"화면 밝기", MB_OK | MB_ICONERROR);
+            return;
+        }
+
+        g_force_overlay = enabled;
+        CheckMenuItem(g_advanced_menu, ID_FORCE_OVERLAY,
+                      MF_BYCOMMAND | (enabled ? MF_CHECKED : MF_UNCHECKED));
+        for (i = 0; i < g_monitor_count; i++) {
+            g_monitors[i].brightness_id = ++g_next_brightness_id;
+        }
+        update_brightness_requests();
         return;
     }
 
@@ -1475,7 +1632,7 @@ static void handle_command(HWND hwnd, int id)
             _snwprintf(message, sizeof(message) / sizeof(message[0]),
                        L"시작 프로그램 설정을 변경하지 못했습니다. (오류 %ld)", (long)result);
             message[(sizeof(message) / sizeof(message[0])) - 1] = L'\0';
-            MessageBoxW(hwnd, message, utf8_wide("화면 필터 밝기"), MB_OK | MB_ICONERROR);
+            MessageBoxW(hwnd, message, utf8_wide("화면 밝기"), MB_OK | MB_ICONERROR);
         }
         return;
     }
@@ -1582,9 +1739,7 @@ static void destroy_child_controls(HWND parent)
     ZeroMemory(g_blackout_checks, sizeof(g_blackout_checks));
     ZeroMemory(g_auto_checks, sizeof(g_auto_checks));
     g_mode_label = NULL;
-    g_cfg_label = NULL;
     g_displayed_auto_count = -1;
-    g_cfg_label_initialized = FALSE;
     g_guard_status_shown = FALSE;
     g_updating_controls = FALSE;
 }
@@ -1600,7 +1755,7 @@ static void resize_main_window(HWND hwnd)
     style = (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE);
     ex_style = (DWORD)GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     client_w = 612;
-    client_h = 220 + g_monitor_count * 40;
+    client_h = 196 + g_monitor_count * 40;
 
     rect.left = 0;
     rect.top = 0;
@@ -1652,6 +1807,8 @@ typedef struct {
 static BOOL CALLBACK check_monitor_layout(HMONITOR monitor, HDC dc, LPRECT rect, LPARAM data)
 {
     MonitorLayoutCheck *check = (MonitorLayoutCheck *)data;
+    MONITORINFOEXW info;
+    wchar_t device_path[128];
     int i;
 
     (void)dc;
@@ -1659,10 +1816,14 @@ static BOOL CALLBACK check_monitor_layout(HMONITOR monitor, HDC dc, LPRECT rect,
         return FALSE;
     }
     check->count++;
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfoW(monitor, (MONITORINFO *)&info)) return FALSE;
+    read_monitor_device_path(info.szDevice, device_path);
     for (i = 0; i < g_monitor_count; i++) {
         if (!check->matched[i] && IsWindow(g_monitors[i].overlay) &&
             g_monitors[i].handle == monitor &&
-            same_rect(&g_monitors[i].rect, rect)) {
+            same_rect(&g_monitors[i].rect, rect) &&
+            _wcsicmp(g_monitors[i].device_path, device_path) == 0) {
             check->matched[i] = TRUE;
             return TRUE;
         }
@@ -1683,31 +1844,40 @@ static void refresh_display_layout(HWND hwnd)
 {
     MonitorState states[MAX_MONITORS];
     int state_count;
+    int i;
 
-    if (monitor_layout_unchanged()) {
-        return;
+    if (!monitor_layout_unchanged()) {
+        snapshot_monitor_states(states, &state_count);
+
+        stop_display_mirrors(hwnd);
+        destroy_overlays();
+        create_overlays();
+        restore_monitor_states(states, state_count);
+
+        if (state_count == g_monitor_count && g_controls_ready) {
+            sync_main_controls();
+        } else {
+            destroy_child_controls(hwnd);
+            resize_main_window(hwnd);
+            create_main_controls(hwnd);
+        }
+        rebuild_transform_menu();
+
+        tick_auto();
+        set_all_overlays_topmost(g_topmost_enabled);
+        if (g_topmost_enabled) topmost_watchdog();
     }
 
-    snapshot_monitor_states(states, &state_count);
-
-    destroy_overlays();
-    create_overlays();
-    restore_monitor_states(states, state_count);
-
-    if (state_count == g_monitor_count && g_controls_ready) {
-        sync_main_controls();
-    } else {
-        destroy_child_controls(hwnd);
-        resize_main_window(hwnd);
-        create_main_controls(hwnd);
+    if (g_probe_display_changes && !g_force_overlay && g_brightness_worker_ready) {
+        for (i = 0; i < g_monitor_count; i++) {
+            if (g_monitors[i].brightness_mode == BRIGHTNESS_OVERLAY) {
+                g_monitors[i].brightness_id = ++g_next_brightness_id;
+            }
+        }
     }
 
-    tick_auto();
-
-    set_all_overlays_topmost(g_topmost_enabled);
-    if (g_topmost_enabled) {
-        topmost_watchdog();
-    }
+    g_probe_display_changes = FALSE;
+    update_brightness_requests();
 }
 
 static void schedule_display_refresh(HWND hwnd)
@@ -1788,14 +1958,23 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpa
     }
 
     switch (msg) {
-    case WM_CREATE:
+    case WM_CREATE: {
+        int i;
         g_main = hwnd;
+        g_brightness_worker_ready = brightness_worker_start(hwnd, WM_BRIGHTNESS_RESULT);
+        if (g_brightness_worker_ready) {
+            for (i = 0; i < g_monitor_count; i++) {
+                g_monitors[i].brightness_mode = BRIGHTNESS_PENDING;
+            }
+        }
         create_main_controls(hwnd);
         SetTimer(hwnd, TIMER_AUTO, 60000, NULL);
         tick_auto();
+        update_brightness_requests();
         set_all_overlays_topmost(g_topmost_enabled);
         update_topmost_monitoring(hwnd);
         return 0;
+    }
 
     case WM_COMMAND:
         handle_command(hwnd, LOWORD(wparam));
@@ -1806,6 +1985,10 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpa
         return 0;
 
     case WM_DISPLAYCHANGE:
+        g_probe_display_changes = TRUE;
+        schedule_display_refresh(hwnd);
+        return 0;
+
     case WM_DPICHANGED:
         schedule_display_refresh(hwnd);
         return 0;
@@ -1815,6 +1998,7 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpa
             wparam == DBT_CONFIGCHANGED ||
             wparam == DBT_DEVICEARRIVAL ||
             wparam == DBT_DEVICEREMOVECOMPLETE) {
+            g_probe_display_changes = TRUE;
             schedule_display_refresh(hwnd);
         }
         return TRUE;
@@ -1842,12 +2026,26 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpa
             refresh_display_layout(hwnd);
         } else if (wparam == TIMER_TRAY_RETRY && g_tray_requested) {
             add_tray_icon(hwnd);
+        } else if (wparam == TIMER_MIRROR) {
+            check_display_mirrors(hwnd);
         }
         return 0;
 
     case WM_TOPMOST_RECHECK:
         g_topmost_recheck_pending = FALSE;
         topmost_watchdog();
+        return 0;
+
+    case WM_BRIGHTNESS_RESULT:
+        receive_brightness_result((int)wparam);
+        return 0;
+
+    case WM_HOTKEY:
+        if (wparam == HOTKEY_RESET_DISPLAY && g_reset_hotkey_registered) {
+            stop_display_mirrors(hwnd);
+            display_rotation_restore_all();
+            rebuild_transform_menu();
+        }
         return 0;
 
     case WM_TRAYICON:
@@ -1862,13 +2060,21 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpa
         DestroyWindow(hwnd);
         return 0;
 
+    case WM_ENDSESSION:
+        if (wparam) DestroyWindow(hwnd);
+        return 0;
+
     case WM_DESTROY:
         KillTimer(hwnd, TIMER_AUTO);
         g_topmost_enabled = FALSE;
         update_topmost_monitoring(hwnd);
         KillTimer(hwnd, TIMER_DISPLAY_REFRESH);
         remove_tray_icon(hwnd);
+        stop_display_mirrors(hwnd);
         destroy_overlays();
+        brightness_worker_stop();
+        g_brightness_worker_ready = FALSE;
+        display_rotation_restore_all();
         PostQuitMessage(0);
         return 0;
     }
@@ -1903,26 +2109,26 @@ static BOOL register_classes(void)
 static HMENU create_main_menu(void)
 {
     HMENU menu = CreateMenu();
-    HMENU settings = CreatePopupMenu();
+    HMENU settings;
 
-    if (!menu || !settings) {
-        if (settings) DestroyMenu(settings);
-        if (menu) DestroyMenu(menu);
-        return NULL;
-    }
+    if (!menu) return NULL;
+    settings = append_submenu(menu, L"설정");
+    g_advanced_menu = append_submenu(menu, L"고급 설정");
 
-    if (!AppendMenuW(settings, MF_STRING | (g_topmost_enabled ? MF_CHECKED : 0),
+    if (!settings || !g_advanced_menu ||
+        !AppendMenuW(settings, MF_STRING | (g_topmost_enabled ? MF_CHECKED : 0),
                      ID_TOPMOST, utf8_wide("필터를 항상 최상위로 설정")) ||
         !AppendMenuW(settings, MF_STRING | (is_startup_registered() ? MF_CHECKED : 0),
                      ID_STARTUP, utf8_wide("Windows 시작 시 자동 실행")) ||
-        !AppendMenuW(settings, MF_STRING, ID_EDIT_SCHEDULE,
-                     utf8_wide("자동 밝기 스케줄 수정")) ||
-        !AppendMenuW(menu, MF_POPUP, (UINT_PTR)settings, utf8_wide("설정"))) {
-        DestroyMenu(settings);
+        !AppendMenuW(settings, MF_STRING, ID_EDIT_SCHEDULE, L"자동 밝기 시간표 편집") ||
+        !AppendMenuW(g_advanced_menu, MF_STRING | (g_force_overlay ? MF_CHECKED : 0),
+                     ID_FORCE_OVERLAY, L"오버레이만 사용") ||
+        !(g_transform_menu = append_submenu(g_advanced_menu, L"모니터 임시 회전"))) {
         DestroyMenu(menu);
         return NULL;
     }
 
+    rebuild_transform_menu();
     return menu;
 }
 
@@ -1934,7 +2140,7 @@ static HWND create_main_window(void)
     HMENU menu = create_main_menu();
     HWND hwnd;
     int client_w = 612;
-    int client_h = 220 + g_monitor_count * 40;
+    int client_h = 196 + g_monitor_count * 40;
 
     if (!menu) {
         return NULL;
@@ -1949,7 +2155,7 @@ static HWND create_main_window(void)
     hwnd = CreateWindowExW(
         ex_style,
         L"ScreenDimmerMain",
-        utf8_wide("화면 필터 밝기"),
+        utf8_wide("화면 밝기"),
         style,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
@@ -2002,14 +2208,16 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show_cmd)
                                DEFAULT_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Malgun Gothic");
 
     icc.dwSize = sizeof(icc);
-    icc.dwICC = ICC_BAR_CLASSES | ICC_STANDARD_CLASSES;
+    icc.dwICC = ICC_BAR_CLASSES | ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES | ICC_DATE_CLASSES;
     InitCommonControlsEx(&icc);
 
     g_taskbar_created_msg = RegisterWindowMessageW(L"TaskbarCreated");
-    load_schedule();
+    resolve_cfg_path();
+    g_schedule_count = schedule_load(g_cfg_path, g_schedule, NULL);
+    g_force_overlay = load_force_overlay();
 
     if (!register_classes()) {
-        MessageBoxW(NULL, utf8_wide("윈도우 클래스를 등록하지 못했습니다."), utf8_wide("화면 필터 밝기"), MB_ICONERROR);
+        MessageBoxW(NULL, utf8_wide("윈도우 클래스를 등록하지 못했습니다."), utf8_wide("화면 밝기"), MB_ICONERROR);
         release_graphics_resources();
         close_single_instance_mutex();
         return 1;
@@ -2017,7 +2225,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show_cmd)
 
     create_overlays();
     if (g_monitor_count <= 0) {
-        MessageBoxW(NULL, utf8_wide("모니터를 찾지 못했습니다."), utf8_wide("화면 필터 밝기"), MB_ICONERROR);
+        MessageBoxW(NULL, utf8_wide("모니터를 찾지 못했습니다."), utf8_wide("화면 밝기"), MB_ICONERROR);
         release_graphics_resources();
         close_single_instance_mutex();
         return 1;
@@ -2026,7 +2234,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show_cmd)
     hwnd = create_main_window();
     if (!hwnd) {
         destroy_overlays();
-        MessageBoxW(NULL, utf8_wide("창을 만들지 못했습니다."), utf8_wide("화면 필터 밝기"), MB_ICONERROR);
+        MessageBoxW(NULL, utf8_wide("창을 만들지 못했습니다."), utf8_wide("화면 밝기"), MB_ICONERROR);
         release_graphics_resources();
         close_single_instance_mutex();
         return 1;
@@ -2046,6 +2254,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show_cmd)
         DispatchMessageW(&msg);
     }
 
+    brightness_worker_stop();
     release_graphics_resources();
     close_single_instance_mutex();
     return (int)msg.wParam;

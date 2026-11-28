@@ -14,9 +14,11 @@ try {
 
     & $gcc -std=c11 -Os -ffunction-sections -fdata-sections `
         -Wall -Wextra -Wpedantic -mwindows -static -s `
-        '-Wl,--gc-sections' 'screendimmer.c' $resourceObject `
+        '-Wl,--gc-sections' 'screendimmer.c' 'brightness_worker.c' 'ddc_brightness.c' `
+        'wmi_brightness.c' 'schedule.c' 'schedule_editor.c' 'display_rotation.c' 'display_mirror.c' $resourceObject `
         -o (Join-Path $outputDir 'ScreenDimmer.exe') `
-        -lcomctl32 -lshell32 -ladvapi32 -lgdi32 -luser32 -lole32 -luuid
+        -lcomctl32 -lshell32 -ladvapi32 -lgdi32 -luser32 -lole32 -luuid `
+        -ldxva2 -loleaut32 -lwbemuuid -lsetupapi
     if ($LASTEXITCODE -ne 0) { throw "gcc failed with exit code $LASTEXITCODE" }
 } finally {
     Pop-Location
