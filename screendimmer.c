@@ -854,6 +854,18 @@ static void tick_auto(void)
     }
 }
 
+/* Re-arm at the next wall-clock minute so schedule changes are not delayed by
+   the offset between the app's launch time and the minute boundary. */
+static void arm_auto_timer(HWND hwnd)
+{
+    SYSTEMTIME now;
+    UINT delay;
+
+    GetLocalTime(&now);
+    delay = 60000u - (UINT)now.wSecond * 1000u - now.wMilliseconds;
+    SetTimer(hwnd, TIMER_AUTO, delay, NULL);
+}
+
 static void set_monitor_auto(int index, BOOL enabled)
 {
     BOOL was_blackout;
@@ -2007,7 +2019,7 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpa
             }
         }
         create_main_controls(hwnd);
-        SetTimer(hwnd, TIMER_AUTO, 60000, NULL);
+        arm_auto_timer(hwnd);
         tick_auto();
         update_brightness_requests();
         set_all_overlays_topmost(g_topmost_enabled);
@@ -2027,6 +2039,18 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpa
         g_probe_display_changes = TRUE;
         schedule_display_refresh(hwnd);
         return 0;
+
+    case WM_TIMECHANGE:
+        tick_auto();
+        arm_auto_timer(hwnd);
+        return 0;
+
+    case WM_POWERBROADCAST:
+        if (wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND) {
+            tick_auto();
+            arm_auto_timer(hwnd);
+        }
+        return TRUE;
 
     case WM_DPICHANGED:
         schedule_display_refresh(hwnd);
@@ -2058,6 +2082,7 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpa
     case WM_TIMER:
         if (wparam == TIMER_AUTO) {
             tick_auto();
+            arm_auto_timer(hwnd);
         } else if (wparam == TIMER_TOPMOST) {
             topmost_watchdog();
         } else if (wparam == TIMER_DISPLAY_REFRESH) {

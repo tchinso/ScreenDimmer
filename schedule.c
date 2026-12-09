@@ -11,25 +11,27 @@
 static const char *const day_names[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
 
 enum {
-    MONDAY_TO_THURSDAY = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4),
-    FRIDAY_TO_SUNDAY = (1u << 5) | (1u << 6) | (1u << 0)
+    SUNDAY_TO_THURSDAY = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4),
+    MONDAY_TO_FRIDAY = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5),
+    FRIDAY_AND_SATURDAY = (1u << 5) | (1u << 6),
+    SATURDAY_AND_SUNDAY = (1u << 6) | (1u << 0)
 };
 
 static const ScheduleRule default_schedule[] = {
-    { 2 * 60, 6 * 60, 40, SCHEDULE_ALL_DAYS },
     { 6 * 60, 6 * 60 + 10, 60, SCHEDULE_ALL_DAYS },
     { 6 * 60 + 10, 6 * 60 + 20, 70, SCHEDULE_ALL_DAYS },
     { 6 * 60 + 20, 6 * 60 + 30, 80, SCHEDULE_ALL_DAYS },
     { 6 * 60 + 30, 17 * 60, 90, SCHEDULE_ALL_DAYS },
-    { 17 * 60, 19 * 60, 70, MONDAY_TO_THURSDAY },
-    { 19 * 60, 21 * 60, 65, MONDAY_TO_THURSDAY },
-    { 21 * 60, 23 * 60, 60, MONDAY_TO_THURSDAY },
-    { 23 * 60, 23 * 60 + 59, 55, MONDAY_TO_THURSDAY },
-    { 23 * 60 + 59, 1 * 60, 50, MONDAY_TO_THURSDAY },
-    { 1 * 60, 2 * 60, 45, MONDAY_TO_THURSDAY },
-    { 17 * 60, 23 * 60 + 59, 80, FRIDAY_TO_SUNDAY },
-    { 0, 2 * 60, 70, FRIDAY_TO_SUNDAY },
-    { 2 * 60, 6 * 60, 55, FRIDAY_TO_SUNDAY }
+    { 17 * 60, 19 * 60, 70, SUNDAY_TO_THURSDAY },
+    { 19 * 60, 21 * 60, 65, SUNDAY_TO_THURSDAY },
+    { 21 * 60, 23 * 60, 60, SUNDAY_TO_THURSDAY },
+    { 23 * 60, 23 * 60 + 59, 55, SUNDAY_TO_THURSDAY },
+    { 0, 1 * 60, 50, MONDAY_TO_FRIDAY },
+    { 1 * 60, 2 * 60, 45, MONDAY_TO_FRIDAY },
+    { 2 * 60, 6 * 60, 40, MONDAY_TO_FRIDAY },
+    { 17 * 60, 23 * 60 + 59, 80, FRIDAY_AND_SATURDAY },
+    { 0, 2 * 60, 70, SATURDAY_AND_SUNDAY },
+    { 2 * 60, 6 * 60, 55, SATURDAY_AND_SUNDAY }
 };
 
 static const char *skip_space(const char *text)
@@ -152,11 +154,12 @@ int schedule_pick(const ScheduleRule *rules, int count, int weekday, int minutes
     for (i = 0; i < count; i++) {
         const ScheduleRule *rule = &rules[i];
         if (rule->start_minutes < rule->end_minutes) {
-            if ((rule->days & today) && minutes >= rule->start_minutes && minutes <= rule->end_minutes) {
+            if ((rule->days & today) && minutes >= rule->start_minutes &&
+                (minutes < rule->end_minutes || (rule->end_minutes == 1439 && minutes == 1439))) {
                 return rule->value;
             }
         } else if (((rule->days & today) && minutes >= rule->start_minutes) ||
-                   ((rule->days & yesterday) && minutes <= rule->end_minutes)) {
+                   ((rule->days & yesterday) && minutes < rule->end_minutes)) {
             return rule->value;
         }
     }
